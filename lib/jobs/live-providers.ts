@@ -318,7 +318,7 @@ function sourcePublisherMatches(source: "LinkedIn" | "Indeed" | "Glassdoor", pub
 }
 
 async function fetchJSearchProvider(
-  source: "LinkedIn" | "Indeed" | "Glassdoor",
+  source: "LinkedIn" | "Glassdoor",
   search: JobSearchQuery
 ): Promise<ProviderResult> {
   const apiKey = process.env.RAPIDAPI_KEY;
@@ -393,6 +393,140 @@ async function fetchJSearchProvider(
     return {
       jobs: [],
       error: `${source} API fetch failed: ${error instanceof Error ? error.message : "unknown error"}`,
+      hadProviderFailure: true
+    };
+  }
+}
+
+function apifyIndeedInput(search: JobSearchQuery) {
+  const override = process.env.APIFY_INDEED_INPUT_JSON;
+
+  if (override) {
+    try {
+      return JSON.parse(override);
+    } catch {
+      return {
+        query: search.query,
+        location: search.location,
+        maxItems: 25
+      };
+    }
+  }
+
+  return {
+    query: search.query,
+    location: search.location,
+    maxItems: 25,
+    proxyConfiguration: {
+      useApifyProxy: true
+    }
+  };
+}
+
+function apifyIndeedUrl(actorId: string) {
+  return `https://api.apify.com/v2/acts/${encodeURIComponent(
+    actorId
+  )}/run-sync-get-dataset-items?clean=true&format=json`;
+}
+
+function firstText(item: JsonRecord, keys: string[]) {
+  for (const key of keys) {
+    const value = text(item[key]);
+    if (value) return value;
+  }
+
+  return "";
+}
+
+function nestedCompany(item: JsonRecord) {
+  const company = item.company as JsonRecord | string | undefined;
+
+  if (typeof company === "string") return company;
+
+  return text(company?.name);
+}
+
+async function fetchApifyIndeed(search: JobSearchQuery): Promise<ProviderResult> {
+  const token = process.env.APIFY_TOKEN;
+  const actorId = process.env.APIFY_INDEED_ACTOR_ID || "hMvNSpz3JnHgl5jkh";
+
+  if (!token) {
+    return {
+      jobs: [],
+      error: "Indeed requires APIFY_TOKEN for the configured Apify actor.",
+      hadProviderFailure: true
+    };
+  }
+
+  try {
+    const response = await fetch(apifyIndeedUrl(actorId), {
+      method: "POST",
+      headers: {
+        accept: "application/json",
+        "content-type": "application/json",
+        authorization: `Bearer ${token}`
+      },
+      body: JSON.stringify(apifyIndeedInput(search))
+    });
+
+    if (!response.ok) {
+      throw new Error(`HTTP ${response.status}`);
+    }
+
+    const payload = (await response.json()) as JsonRecord[];
+    const jobs = filterValidJobs(
+      payload.map((item) => {
+        const title = firstText(item, ["title", "jobTitle", "job_title", "position", "name"]);
+        const company =
+          firstText(item, ["companyName", "company_name", "employerName", "employer_name"]) ||
+          nestedCompany(item) ||
+          "Unknown company";
+        const description = stripHtml(
+          firstText(item, ["description", "jobDescription", "job_description", "summary"])
+        );
+        const location = firstText(item, ["location", "jobLocation", "formattedLocation", "city"]);
+        const sourceUrl = firstText(item, [
+          "url",
+          "jobUrl",
+          "job_url",
+          "jobApplyUrl",
+          "applyUrl",
+          "apply_url",
+          "link"
+        ]);
+
+        return {
+          id: toSourceId("Indeed", firstText(item, ["id", "jobId", "job_id"]) || `${title}-${company}-${sourceUrl}`),
+          title: title || "Indeed role",
+          company,
+          location: location || search.location || "Remote",
+          source: "Indeed",
+          sourceUrl,
+          postedAt: firstText(item, [
+            "postedAt",
+            "posted_at",
+            "date",
+            "publicationDate",
+            "createdAt"
+          ]) || new Date().toISOString(),
+          salary: firstText(item, ["salary", "salaryText", "salary_text"]) || undefined,
+          workMode: inferWorkMode(`${title} ${location} ${description}`),
+          employmentType: inferEmploymentType(firstText(item, ["jobType", "job_type", "employmentType"])),
+          summary: description.slice(0, 260) || `${title} at ${company}`,
+          skills: skillsFrom(title, description)
+        } satisfies NormalizedJob;
+      }),
+      search
+    );
+
+    return {
+      jobs,
+      error: jobs.length === 0 ? "Indeed Apify actor returned no valid ServiceNow postings." : undefined
+    };
+  } catch (error) {
+    return {
+      jobs: [],
+      error: `Indeed Apify actor failed: ${error instanceof Error ? error.message : "unknown error"}`,
       hadProviderFailure: true
     };
   }
@@ -731,7 +865,7 @@ async function fetchUsaJobs(search: JobSearchQuery): Promise<ProviderResult> {
 
 const providers: Record<JobSource, JobProvider> = {
   LinkedIn: (search) => fetchJSearchProvider("LinkedIn", search),
-  Indeed: (search) => fetchJSearchProvider("Indeed", search),
+  Indeed: fetchApifyIndeed,
   Glassdoor: (search) => fetchJSearchProvider("Glassdoor", search),
   Dice: (search) => fetchJsonLdProvider("Dice", search),
   "Built In": (search) => fetchJsonLdProvider("Built In", search),
